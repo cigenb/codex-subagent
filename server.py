@@ -22,7 +22,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-__version__ = "0.2.8"
+__version__ = "0.2.9"
 
 
 def _detect_client(argv: List[str]) -> str:
