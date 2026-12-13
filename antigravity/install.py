@@ -20,11 +20,15 @@ def install() -> None:
     rules_dir = PLUGIN_DIR / "rules"
     rules_dir.mkdir(parents=True, exist_ok=True)
 
-    shutil.copyfile(AGY_DIR / "plugin.json", PLUGIN_DIR / "plugin.json")
-    shutil.copyfile(AGY_DIR / "AGENTS.md", rules_dir / "AGENTS.md")
-
     server_py = str(REPO_ROOT / "server.py")
     hook_py = str(AGY_DIR / "hook.py")
+    wait_py = str(AGY_DIR / "wait.py")
+
+    shutil.copyfile(AGY_DIR / "plugin.json", PLUGIN_DIR / "plugin.json")
+    rules_text = (AGY_DIR / "AGENTS.md").read_text(encoding="utf-8").replace(
+        r"<install-dir>\antigravity\wait.py", wait_py
+    )
+    (rules_dir / "AGENTS.md").write_text(rules_text, encoding="utf-8")
 
     mcp_config = {
         "mcpServers": {
@@ -54,6 +58,7 @@ def install() -> None:
     print(f"Installed Antigravity plugin to {PLUGIN_DIR}")
     print(f"  server: {server_py} --client antigravity")
     print(f"  hook:   {hook_py}")
+    print(f"  wait:   {wait_py}")
 
 
 def uninstall() -> None:

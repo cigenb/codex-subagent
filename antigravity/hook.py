@@ -97,11 +97,14 @@ def _pick_session(live: List[Tuple[Path, Dict[str, Any]]],
     return live[0]
 
 
-def find_session(event: str, conversation_id: str) -> Tuple[Optional[Path], Optional[Dict[str, Any]]]:
+def find_session(
+    event: str, conversation_id: str
+) -> Tuple[Optional[Path], Optional[Dict[str, Any]], Optional[Dict[int, Tuple[int, str]]], float]:
     candidates = _read_actionable_sessions(event, conversation_id)
     if not candidates:
-        return None, None
+        return None, None, None, 0.0
 
+    snapshot_at = time.time()
     table = process_table()
     live: List[Tuple[int, Path, Dict[str, Any]]] = []
     for path, data in candidates:
@@ -109,19 +112,83 @@ def find_session(event: str, conversation_id: str) -> Tuple[Optional[Path], Opti
         if host_pid is not None and server_alive(table, data.get("server_pid"), host_pid):
             live.append((host_pid, path, data))
     if not live:
-        return None, None
+        return None, None, table, snapshot_at
 
     # 优先匹配同一宿主进程下的存活服务，避免多个宿主实例互相干扰
     ancestor_set = set(ancestors(os.getpid(), table))
     same_host = [(path, data) for host_pid, path, data in live if host_pid in ancestor_set]
     if same_host:
-        return _pick_session(same_host, conversation_id)
+        path, data = _pick_session(same_host, conversation_id)
+        return path, data, table, snapshot_at
 
     # 兜底：若 MCP 服务由独立子进程托管导致不在祖先链上，从独立状态目录的存活服务中选
-    return _pick_session([(path, data) for _, path, data in live], conversation_id)
+    path, data = _pick_session([(path, data) for _, path, data in live], conversation_id)
+    return path, data, table, snapshot_at
 
 
-def deliver(event: str, conversation_id: str, path: Path, ack_path: Path) -> None:
+def _active_waiters(
+    table: Optional[Dict[int, Tuple[int, str]]],
+    snapshot_at: float,
+    conversation_id: str,
+) -> Tuple[bool, set]:
+    """返回存活的后台 wait.py 是否覆盖整个会话以及其监视的任务 ID 集合，并顺手清理已退出 waiter 的残留文件。"""
+    cover_all = False
+    watched: set = set()
+    if not STATE_DIR.exists():
+        return cover_all, watched
+    if table is None:
+        snapshot_at = time.time()
+        table = process_table()
+    now = time.time()
+    for p in STATE_DIR.glob("waiter-*.json"):
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            continue
+        try:
+            w = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            if now - mtime > 10:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+            continue
+        if not isinstance(w, dict):
+            continue
+        pid = w.get("pid")
+        ppid = w.get("ppid")
+        entry = table.get(pid) if isinstance(pid, int) else None
+        alive = bool(entry and entry[1].lower().startswith("python") and (not ppid or entry[0] == ppid))
+        if not alive:
+            # 刚在进程快照之后启动的 waiter 视为存活，不误判也不删
+            if mtime >= snapshot_at - 0.5:
+                alive = True
+            else:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+                continue
+        w_cid = str(w.get("conversation_id") or "")
+        if w_cid and conversation_id and w_cid != conversation_id:
+            continue
+        tids = w.get("task_ids") or []
+        if tids:
+            watched.update(str(i) for i in tids)
+        elif w_cid and w_cid == conversation_id:
+            cover_all = True
+    return cover_all, watched
+
+
+def deliver(
+    event: str,
+    conversation_id: str,
+    path: Path,
+    ack_path: Path,
+    table: Optional[Dict[int, Tuple[int, str]]] = None,
+    snapshot_at: float = 0.0,
+) -> None:
     # 拿锁后重读最新状态与 ack，防止并发 hook 之间读到旧快照
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -161,35 +228,41 @@ def deliver(event: str, conversation_id: str, path: Path, ack_path: Path) -> Non
                and not t.get("detach") and not t.get("waited")]
 
     if finished:
-        text = ("Codex subagent tasks finished; results below. Show review findings to the user before changing "
-                "anything. A task reporting done is not sign-off; verify critical changes yourself.\n\n"
+        text = ("Codex subagent tasks finished; results below. Before changing anything, show the user the review "
+                "findings you plan to adopt. A task reporting done is not sign-off; verify critical changes yourself.\n\n"
                 + "\n\n".join(t["text"] for t in finished))
-        ack["delivered"].extend(t["id"] for t in finished)
-        save_ack()
         if event == "Stop":
             emit({"decision": "continue", "reason": text})
         else:
             emit({"injectSteps": [{"systemMessage": {"systemMessage": text}}]})
+        # 先输出再记账：输出失败（hook 被取消、管道断开）时结果留给下一次 hook，宁可重复不漏送
+        ack["delivered"].extend(t["id"] for t in finished)
+        save_ack()
         return
 
     if event == "Stop" and running:
+        cover_all, watched = _active_waiters(table, snapshot_at, conversation_id)
+        if cover_all:
+            emit({})
+            return
+        running = [t for t in running if t["id"] not in watched]
         to_remind = [t for t in running if ack["stop_reminders"].get(t["id"], 0) < MAX_STOP_REMINDERS]
         if not to_remind:
             emit({})
             return
         for t in to_remind:
             ack["stop_reminders"][t["id"]] = ack["stop_reminders"].get(t["id"], 0) + 1
-        save_ack()
         ids = ", ".join(t["id"] for t in to_remind)
         emit({
             "decision": "continue",
             "reason": (
-                f"Codex subagent tasks are still running: {ids}. If you need their results, call codex_wait "
-                f"(or do other work first and wait later). If the user said not to wait, just end your turn: "
-                f"the tasks keep running in the background and their results are delivered automatically next time. "
-                f"Do not interrupt tasks just to end the turn."
+                f"Codex subagent tasks are still running: {ids}. If you need their results, start the background "
+                f"wait script (or call codex_wait, or do other work first). If the user said not to wait, just end "
+                f"your turn: the tasks keep running in the background and their results are delivered automatically "
+                f"next time. Do not interrupt tasks just to end the turn."
             ),
         })
+        save_ack()  # 先输出再记账：输出失败时这次提醒不算用掉
         return
 
     emit({})
@@ -209,7 +282,7 @@ def main() -> None:
             return
 
         conversation_id = str(payload.get("conversationId") or "")
-        path, data = find_session(event, conversation_id)
+        path, data, table, snapshot_at = find_session(event, conversation_id)
         if not path or data is None:
             emit({})
             return
@@ -229,7 +302,7 @@ def main() -> None:
             return
         os.close(fd)
         try:
-            deliver(event, conversation_id, path, ack_path)
+            deliver(event, conversation_id, path, ack_path, table=table, snapshot_at=snapshot_at)
         finally:
             try:
                 os.unlink(lock_path)

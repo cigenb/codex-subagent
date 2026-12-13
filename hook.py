@@ -29,8 +29,11 @@ TEXT_LIMIT = 9500
 
 
 def pack(header: str, finished, status_tool: str):
-    """在上限内放尽量多的完整结果，放不下的留给下一次 hook；单个结果本身超长时截断并指向全文。"""
-    text, sent = header, []
+    """在上限内放尽量多的完整结果，放不下的留给下一次 hook；单个结果本身超长时截断并指向全文。
+
+    返回 (文本, 已放入的任务, 被截断的任务 id)。
+    """
+    text, sent, truncated = header, [], []
     for t in finished:
         body = t["text"]
         room = TEXT_LIMIT - len(text) - 2
@@ -39,11 +42,12 @@ def pack(header: str, finished, status_tool: str):
                 break
             note = f'\n…(truncated; {status_tool}(ids=["{t["id"]}"], full=true) shows the full result)'
             body = body[:max(0, room - len(note))] + note
+            truncated.append(t["id"])
         text += "\n\n" + body
         sent.append(t)
     if len(sent) < len(finished):
         text += f"\n\n{len(finished) - len(sent)} more finished task(s) will be delivered by the next hook."
-    return text, sent
+    return text, sent, truncated
 
 
 def read_json(path: Path):
@@ -146,11 +150,14 @@ def deliver(event: str, path: Path, data, ack_path: Path) -> None:
                if t["status"] == "running" and not t.get("detach") and not t.get("waited")]
 
     if finished:
-        text, sent = pack("Codex subagent tasks finished; results below. Show review findings to the user before "
-                          "changing anything. A task reporting done is not sign-off; verify critical changes yourself.",
-                          finished, "codex_status")
+        text, sent, truncated = pack(
+            "Codex subagent tasks finished; results below. Before changing anything, show the user the review "
+            "findings you plan to adopt. A task reporting done is not sign-off; verify critical changes yourself.",
+            finished, "codex_status")
         emit(event, text)
         ack["delivered"].extend(t["id"] for t in sent)
+        # 截断送达的不算完整送达：等待类返回仍给全文（server._hook_delivered）
+        ack.setdefault("truncated", []).extend(truncated)
         save_ack()
         return
 

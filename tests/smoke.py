@@ -163,11 +163,11 @@ def main():
     ok_txt = o2 if e1 else o1
     check(thread_of(ok_txt) == tid, "续问跑在同一个 thread 上")
     m, em = c.call("codex_spawn", prompt="只回复 M", thread_id=tid, model="gpt-6.1-terra", effort="medium", wait_s=120)
-    check(not em and "completed" in m.splitlines()[0], "续问时换模型生效且完成")
-    q, eq = c.call("codex_spawn", prompt="只回复 Q", thread_id=tid, effort="medium", fast=True, wait_s=120)
-    check(not eq and "completed" in q.splitlines()[0], "fast 任务完成")
-    n, en = c.call("codex_spawn", prompt="只回复 N", thread_id=tid, effort="medium", wait_s=120)
-    check(not en and "completed" in n.splitlines()[0], "fast 之后不带 fast 续问完成")
+    check(not em and "completed" in m.splitlines()[0], "续问时换成 Terra（默认 Fast）生效且完成")
+    q, eq = c.call("codex_spawn", prompt="只回复 Q", thread_id=tid, effort="medium", fast=False, wait_s=120)
+    check(not eq and "completed" in q.splitlines()[0], "Terra 显式关 fast 完成")
+    n, en = c.call("codex_spawn", prompt="只回复 N", thread_id=tid, model="gpt-6.3-astra", effort="medium", fast=True, wait_s=120)
+    check(not en and "completed" in n.splitlines()[0], "换回默认模型并开 fast 完成")
     f, ef = c.call("codex_spawn", prompt="只回复 E", cwd=repo, model="no-such-model", wait_s=60)
     check(not ef and "failed" in f.splitlines()[0], "非法模型 -> 任务 failed 且带错误信息")
 

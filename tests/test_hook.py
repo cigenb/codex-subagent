@@ -27,19 +27,20 @@ def task(i, size, status="completed"):
 
 class PackTest(unittest.TestCase):
     def test_small_results_all_fit(self):
-        text, sent = hook.pack("H", [task(i, 500) for i in range(3)], "codex_status")
+        text, sent, _ = hook.pack("H", [task(i, 500) for i in range(3)], "codex_status")
         self.assertEqual(len(sent), 3)
         self.assertNotIn("more finished", text)
 
     def test_large_results_split_across_hooks(self):
-        text, sent = hook.pack("H", [task(i, 6000) for i in range(3)], "codex_status")
+        text, sent, _ = hook.pack("H", [task(i, 6000) for i in range(3)], "codex_status")
         self.assertEqual(len(sent), 1)
         self.assertLessEqual(len(text), LIMIT)
         self.assertIn("2 more finished", text)
 
     def test_single_oversized_result_truncated(self):
-        text, sent = hook.pack("H", [task(0, 20000)], "codex_status")
+        text, sent, truncated = hook.pack("H", [task(0, 20000)], "codex_status")
         self.assertEqual(len(sent), 1)
+        self.assertEqual(truncated, ["t0000000"])
         self.assertLessEqual(len(text), LIMIT)
         self.assertIn('codex_status(ids=["t0000000"], full=true)', text)
 

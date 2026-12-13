@@ -47,15 +47,24 @@ LOG_FILE = STATE_DIR / "server.log"
 
 # 子代理的模型参数独立于 ~/.codex/config.toml（桌面聊天可能开着 Fast，子代理走标准档）
 DEFAULT_SANDBOX = os.environ.get("CODEX_SUB_SANDBOX", "danger-full-access")
-DEFAULT_MODEL = os.environ.get("CODEX_SUB_MODEL", "gpt-6.2-sol")
+DEFAULT_MODEL = os.environ.get("CODEX_SUB_MODEL", "gpt-6.3-astra")
 DEFAULT_EFFORT = os.environ.get("CODEX_SUB_EFFORT", "high")
 DEFAULT_SERVICE_TIER = os.environ.get("CODEX_SUB_SERVICE_TIER", "default")
 FAST_SERVICE_TIER = "priority"  # Codex 界面里的 Fast
 
 # 可选模型：Codex 界面显示名 -> app-server 的 model id
-MODELS = ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra"]
-MODEL_DESC = ("GPT-6.2 Sol = gpt-6.2-sol (default), GPT-6.2 Astra = gpt-6.2-astra, GPT-6.1 Terra = gpt-6.1-terra. "
+MODELS = ["gpt-6.3-astra", "gpt-6.1-terra"]
+MODEL_DESC = ("GPT-6.3 Astra = gpt-6.3-astra (default), GPT-6.1 Terra = gpt-6.1-terra (Fast tier by default). "
               "Set only when the user asks for a specific model.")
+# 这些模型不传 fast 时默认走 Fast 档
+FAST_BY_DEFAULT = {"gpt-6.1-terra"}
+
+
+def service_tier(model: Optional[str], fast: Optional[bool]) -> str:
+    """fast 显式给出时优先于 CODEX_SUB_SERVICE_TIER；不给时按模型决定。"""
+    if fast is None:
+        return FAST_SERVICE_TIER if model in FAST_BY_DEFAULT else DEFAULT_SERVICE_TIER
+    return FAST_SERVICE_TIER if fast else "default"
 
 MAX_WAIT_S = 3000  # Claude 下也是 codex_wait 的默认超时：等待转入后台后不占前台，一次等待应覆盖整个任务
 # Antigravity 单次 MCP 调用固定超时上限为 3 分钟，单次等待上限控制在 150s 以内以优雅返回状态
@@ -64,6 +73,7 @@ DEFAULT_WAIT_S = 120 if IS_AGY else MAX_WAIT_S
 HEARTBEAT_S = 10
 RPC_TIMEOUT_S = 60
 RESULT_PREVIEW_CHARS = 6000
+FILES_PREVIEW = 30
 
 # 随 initialize 返回，Claude Code 会加载到系统提示
 # 两个宿主共用的派发条件：只在这三种情况派，其余自己做
@@ -72,21 +82,21 @@ _WHEN_TO_DELEGATE = """When to delegate: only in these cases; otherwise do the w
 - The work splits into independent parts that can run in parallel with your own work or with each other.
 - You want a second opinion on changes: use codex_review."""
 
-_CLAUDE_INSTRUCTIONS = f"""codex-sub: run tasks on a Codex subagent (default GPT-6.2 Sol; GPT-6.2 Astra / GPT-6.1 Terra on request) in the background.
+_CLAUDE_INSTRUCTIONS = f"""codex-sub: run tasks on a Codex subagent (default GPT-6.3 Astra; GPT-6.1 Terra on request) in the background.
 {_WHEN_TO_DELEGATE}
 Writing the prompt: the subagent cannot see this conversation, so include the background, relevant file paths and constraints. State the goal, scope (which files or directories it may change), done criteria (which checks to run) and return format (conclusions with file:line, no large code dumps). Pass the project's absolute path as cwd. For follow-ups (thread_id), send only the new instructions.
-Results: finished results are delivered to this session automatically. Show codex_review findings to the user before changing anything. A task reporting "done" is not sign-off; verify critical changes yourself.
+Results: finished results are delivered to this session automatically. Before changing anything, show the user the codex_review findings you plan to adopt. A task reporting "done" is not sign-off; verify critical changes yourself.
 Waiting: when you have nothing else to do, call codex_wait once. After about two minutes Claude Code moves the call to the background; end your turn then, and the result wakes this session when the task finishes. Do not start a second wait for tasks that already have one."""
 
-_AGY_INSTRUCTIONS = f"""codex-sub: run tasks on a Codex subagent (default GPT-6.2 Sol; GPT-6.2 Astra / GPT-6.1 Terra on request) in the background.
+_AGY_INSTRUCTIONS = f"""codex-sub: run tasks on a Codex subagent (default GPT-6.3 Astra; GPT-6.1 Terra on request) in the background.
 {_WHEN_TO_DELEGATE}
 Writing the prompt: Codex cannot see this conversation, so include the background, relevant file paths and constraints. State the goal, scope (which files or directories it may change), done criteria (which checks to run) and return format (conclusions with file:line, no large code dumps). Pass the current workspace's absolute path as cwd and your current Conversation ID as conversation_id. For follow-ups (thread_id), send only the new instructions.
-Results: finished results are delivered to this conversation automatically by hooks. Show codex_review findings to the user before changing anything. A task reporting "done" is not sign-off; verify critical changes yourself.
+Results: finished results are delivered to this conversation automatically by hooks. Before changing anything, show the user the codex_review findings you plan to adopt. A task reporting "done" is not sign-off; verify critical changes yourself.
 Waiting: when you have nothing else to do, call codex_wait. If it times out, the task keeps running in the background; call codex_wait again or check codex_status."""
 
 INSTRUCTIONS = _AGY_INSTRUCTIONS if IS_AGY else _CLAUDE_INSTRUCTIONS
 
-# 经 thread/start、thread/resume 的 developerInstructions 交给每个子代理线程，~/.codex/AGENTS.md 照常加载；
+# 经 thread/start 的 developerInstructions 交给每个子代理线程，~/.codex/AGENTS.md 照常加载；
 # 与 gemini-sub 的同名常量一致。全局 AGENTS.md 里"先问用户"类规则在非交互模式下无法询问用户，第二条给出裁决
 SUBAGENT_PROMPT = """You are a background subagent working on a task from another agent, and no one can answer questions.
 - Do not ask or wait for confirmation; make reasonable assumptions and state them in your report. Actions your rules say need the user's confirmation: do them only if the task asks for them, otherwise list them as pending.
@@ -224,11 +234,45 @@ def _close_job(job: Optional[int]) -> None:
 # ---------------------------------------------------------------------------
 # 定位 codex 可执行文件
 # ---------------------------------------------------------------------------
+def _packaged_codex() -> Optional[str]:
+    """Codex 桌面应用（MSIX 包）自带的 codex.exe，取版本最高的包。
+
+    WindowsApps 目录不可列举，安装目录从包仓库注册表的 PackageRootFolder 读。
+    """
+    if os.name != "nt":
+        return None
+    import winreg
+    repo = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"
+    found = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, repo) as root:
+            for i in range(winreg.QueryInfoKey(root)[0]):
+                name = winreg.EnumKey(root, i)
+                if not name.startswith("OpenAI.Codex_"):  # 排除 OpenAI.CodexPrimaryRuntime 等其他包
+                    continue
+                try:
+                    with winreg.OpenKey(root, name) as k:
+                        folder = winreg.QueryValueEx(k, "PackageRootFolder")[0]
+                    version = tuple(int(x) for x in name.split("_")[1].split("."))
+                except (OSError, ValueError, IndexError):
+                    continue
+                exe = Path(folder) / "app" / "resources" / "codex.exe"
+                if exe.is_file():
+                    found.append((version, str(exe)))
+    except OSError:
+        return None
+    return max(found)[1] if found else None
+
+
 def find_codex() -> List[str]:
     """优先桌面应用自带的最新版（能读新版 config.toml），其次 PATH。"""
     override = os.environ.get("CODEX_SUB_BIN")
     if override:
         return [override]
+    packaged = _packaged_codex()
+    if packaged:
+        return [packaged]
+    # 旧版桌面应用把 codex.exe 放在这里；新版改为随 MSIX 包分发后此目录不再更新
     base = Path(os.environ.get("LOCALAPPDATA", "")) / "OpenAI" / "Codex" / "bin"
     candidates = sorted(glob.glob(str(base / "*" / "codex.exe")), key=os.path.getmtime)
     if candidates:
@@ -302,7 +346,10 @@ def format_task(task: Task, full: bool = False) -> str:
             lines.append(f"  files changed so far: {len(task.files)}")
         return "\n".join(lines)
     if task.files:
-        lines.append("  files changed: " + ", ".join(task.files))
+        # 改动文件多时列表会挤掉 hook 送达里的结果正文
+        shown = task.files if full else task.files[:FILES_PREVIEW]
+        more = len(task.files) - len(shown)
+        lines.append("  files changed: " + ", ".join(shown) + (f" … and {more} more" if more else ""))
     if task.error:
         lines.append(f"  error: {task.error}")
     msg = task.message.strip() or "(no text output)"
@@ -448,7 +495,7 @@ _NON_INTERACTIVE_REPLIES: Dict[str, Dict[str, Any]] = {
     "item/fileChange/requestApproval": {"decision": "decline"},
     "mcpServer/elicitation/request": {"action": "decline"},
     "item/tool/requestUserInput": {"answers": {}},
-    "item/permissions/requestApproval": {"permissions": {}},
+    "item/permissions/requestApproval": {"permissions": {}, "scope": "turn"},
     "item/tool/call": {"contentItems": [], "success": False},
     "applyPatchApproval": {"decision": "abort"},
     "execCommandApproval": {"decision": "abort"},
@@ -468,17 +515,27 @@ class AppServer:
         self.by_thread: Dict[str, Task] = {}
         self.launch_lock = threading.Lock()  # 开 thread + 起 turn 串行化，防止并发续接同一 thread
         self._stderr = None
-        self._job: Optional[int] = None
+        # 每个 app-server 进程各自的 Job Object：进程退出时关掉，清理它留下的子进程
+        self._jobs: Dict[subprocess.Popen, int] = {}
+
+    def _close_job_of(self, proc: subprocess.Popen) -> None:
+        with self._lock:
+            job = self._jobs.pop(proc, None)
+        _close_job(job)
 
     def ensure(self) -> None:
         with self._start_lock:
             if self.proc is not None and self.proc.poll() is None:
                 return
             self._reset("app-server is not running")
+            # 已退出的旧进程的 Job 一般由 _watch 关，但它要先等读线程最多 5 秒；新进程起来前先关掉，
+            # 免得旧进程留下的命令和新任务同时在跑
+            with self._lock:
+                exited = [p for p in self._jobs if p.poll() is not None]
+            for p in exited:
+                self._close_job_of(p)
             cmd = find_codex() + ["app-server"]
             log(f"启动 app-server: {cmd}")
-            _close_job(self._job)
-            self._job = None
             if self._stderr:
                 self._stderr.close()
                 self._stderr = None
@@ -489,8 +546,10 @@ class AppServer:
                 self._stderr.close()
                 self._stderr = None
                 raise
-            self._job = _attach_cleanup_job(proc)
+            job = _attach_cleanup_job(proc)
             with self._lock:
+                if job:
+                    self._jobs[proc] = job
                 self.proc = proc
             reader = threading.Thread(target=self._reader, args=(proc,), daemon=True)
             reader.start()
@@ -504,8 +563,7 @@ class AppServer:
             except Exception:
                 # 先终止进程树再关 Job：覆盖 Popen 返回到绑定 Job 之间已拉起的子进程
                 terminate_tree(proc.pid)
-                job, self._job = self._job, None
-                _close_job(job)
+                self._close_job_of(proc)
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     proc.wait(timeout=2)
                 with self._lock:
@@ -520,12 +578,10 @@ class AppServer:
     def stop(self) -> None:
         with self._lock:
             proc, self.proc = self.proc, None  # 读循环见 proc 已换掉，不再读 stderr、不再回写状态
-        job, self._job = self._job, None
         if proc:
             # 先 taskkill /T 再关 Job：即使启动器在绑定 Job 前已派生子进程也能整棵清掉
             terminate_tree(proc.pid)
-        _close_job(job)
-        if proc:
+            self._close_job_of(proc)
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=2)
         if self._stderr:
@@ -613,6 +669,8 @@ class AppServer:
         proc.wait()
         reader.join(timeout=5)
         self._on_exit(proc)
+        # 它派生、仍在运行的命令随 Job 一起结束，不留到 MCP 服务退出
+        self._close_job_of(proc)
 
     def _on_exit(self, proc: subprocess.Popen) -> None:
         if self.proc is not proc:
@@ -736,45 +794,34 @@ def _remove_worktree(task: Task, repo_cwd: str) -> None:
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def _open_thread(task: Task, a: Dict[str, Any], sandbox: str) -> None:
-    """新建 thread 或续接旧 thread，填好 task.thread_id / task.model，并登记到 by_thread。"""
+def _open_thread(task: Task, a: Dict[str, Any], sandbox: str) -> Optional[Task]:
+    """新建临时 thread 或续接本进程内存中的旧 thread，填好 task.thread_id / task.model，并登记到 by_thread。
+
+    返回续接前登记在该 thread 上的任务（新建时为 None），起 turn 失败时由调用方恢复。
+    """
     thread_id = a.get("thread_id")
+    prev: Optional[Task] = None
+    model = a.get("model") or DEFAULT_MODEL
     base = {"cwd": task.cwd, "sandbox": sandbox, "approvalPolicy": "never",
-            "model": a.get("model") or DEFAULT_MODEL, "serviceTier": DEFAULT_SERVICE_TIER,
+            "model": model, "serviceTier": service_tier(model, a.get("fast")),
             "developerInstructions": SUBAGENT_PROMPT}
     if thread_id:
         prev = APP.by_thread.get(thread_id)
-        if prev is not None:
-            if not prev.done.is_set():
-                raise ValueError(f"task {prev.id} is still running on thread {thread_id}; wait for it to finish or codex_interrupt it first")
-            # 本进程派出的 thread 仍在 app-server 内存里，直接开新 turn（临时会话也行）；
-            # 没指定的 cwd / model 沿用原 thread，指定了的由 turn/start 覆盖
-            task.thread_id, task.model = thread_id, a.get("model") or prev.model
-            if not a.get("cwd"):
-                task.cwd = prev.cwd
-        else:
-            # 上次会话持久化的 thread，需要从磁盘恢复；没指定的 cwd / model 不覆盖
-            params = dict(base, threadId=thread_id)
-            for key in ("cwd", "model"):
-                if not a.get(key):
-                    del params[key]
-            try:
-                res = APP.request("thread/resume", params)
-            except RuntimeError as exc:
-                raise RuntimeError(f"cannot continue {thread_id}: {exc}. Ephemeral threads can only be continued while this session's "
-                                   "app-server is alive; dispatch with persist=true to continue across sessions") from exc
-            task.thread_id, task.model = str(res["thread"]["id"]), res.get("model")
-            task.cwd = res.get("cwd") or task.cwd
+        if prev is None:
+            raise ValueError(f"unknown or expired thread {thread_id}: subagent threads are ephemeral and can only "
+                             "be continued while this MCP server process is alive; start a new task without thread_id")
+        if not prev.done.is_set():
+            raise ValueError(f"task {prev.id} is still running on thread {thread_id}; wait for it to finish or codex_interrupt it first")
+        # 本进程派出的临时 thread 仍在 app-server 内存里，直接开新 turn；没指定的 cwd / model 沿用原 thread
+        task.thread_id, task.model = thread_id, a.get("model") or prev.model
+        if not a.get("cwd"):
+            task.cwd = prev.cwd
     else:
-        # 默认临时会话：不写入 ~/.codex，也不会出现在 Codex 应用的历史里
-        res = APP.request("thread/start", dict(base, ephemeral=not a.get("persist")))
+        # 固定走临时会话：只驻留 app-server 内存，不写入 ~/.codex，也不会出现在 Codex 桌面应用历史里
+        res = APP.request("thread/start", dict(base, ephemeral=True))
         task.thread_id, task.model = str(res["thread"]["id"]), res.get("model")
-        if a.get("persist"):
-            try:
-                APP.request("thread/name/set", {"threadId": task.thread_id, "name": f"codex-sub {task.id}: {task.prompt[:40]}"})
-            except RuntimeError:
-                pass
     APP.by_thread[task.thread_id] = task
+    return prev
 
 
 def _launch(a: Dict[str, Any], prompt: str, sandbox: str, start_turn, call: "Call") -> str:
@@ -786,24 +833,28 @@ def _launch(a: Dict[str, Any], prompt: str, sandbox: str, start_turn, call: "Cal
         raise ValueError("worktree cannot be combined with thread_id")
     task = Task(uuid.uuid4().hex[:8], prompt, cwd, bool(a.get("detach")),
                 conversation_id=str(a.get("conversation_id") or "").strip())
-    if IS_AGY:
-        log(f"launch task={task.id} conv={task.conversation_id or '-'} cwd={cwd}")
     try:
         if a.get("worktree"):
             info = _create_worktree(task.id, cwd)
             task.branch, task.worktree, task.cwd = info["branch"], info["worktree"], info["cwd"]
         APP.ensure()
         with APP.launch_lock:
-            _open_thread(task, a, sandbox)
+            prev = _open_thread(task, a, sandbox)
             try:
                 task.turn_id = start_turn(task)
             except Exception:
+                # 续问被拒时 thread 仍在 app-server 里，恢复原登记才能再续问
                 if APP.by_thread.get(task.thread_id) is task:
-                    del APP.by_thread[task.thread_id]
+                    if prev is not None:
+                        APP.by_thread[task.thread_id] = prev
+                    else:
+                        del APP.by_thread[task.thread_id]
                 raise
     except Exception:
         _remove_worktree(task, cwd)
         raise
+    if IS_AGY:
+        log(f"launch task={task.id} conv={task.conversation_id or '-'} cwd={task.cwd}")
     STATE.add(task)
     STATE.flush()
 
@@ -823,7 +874,7 @@ def _report(task: Task, call: "Call", full: bool = False) -> str:
 
 
 def _hook_delivered() -> set:
-    """Claude hook 已经送进会话的任务 id（.ack.json）。读不到就当没有：宁可重复，不能漏送。
+    """Claude hook 已经完整送进会话的任务 id（.ack.json，截断送达的除外）。读不到就当没有：宁可重复，不能漏送。
 
     Antigravity 的 hook 没有按长度分批送达，那边一律返回全文。
     """
@@ -831,7 +882,7 @@ def _hook_delivered() -> set:
         return set()
     try:
         data = json.loads(session_files(STATE.path)[1].read_text(encoding="utf-8"))
-        return set(data.get("delivered") or ())
+        return set(data.get("delivered") or ()) - set(data.get("truncated") or ())
     except (OSError, ValueError, AttributeError):
         return set()
 
@@ -852,9 +903,9 @@ def tool_spawn(a: Dict[str, Any], call: "Call") -> str:
     effort = a.get("effort") or DEFAULT_EFFORT
 
     def start(task: Task) -> str:
-        # turn/start 的 serviceTier 对之后的回合也生效，每回合都显式传，续问才不会沿用上一回合的 Fast
+        # turn/start 的 serviceTier 对之后的回合也生效，每回合都显式传，续问才不会沿用上一回合的档位
         params = {"threadId": task.thread_id, "cwd": task.cwd, "effort": effort,
-                  "serviceTier": FAST_SERVICE_TIER if a.get("fast") else DEFAULT_SERVICE_TIER,
+                  "serviceTier": service_tier(task.model, a.get("fast")),
                   "input": [{"type": "text", "text": prompt}]}
         if a.get("model"):
             params["model"] = a["model"]
@@ -980,7 +1031,12 @@ def tool_steer(a: Dict[str, Any], call: "Call") -> str:
 def tool_interrupt(a: Dict[str, Any], call: "Call") -> str:
     task = _get(a["id"])
     if not task.done.is_set():
-        APP.request("turn/interrupt", {"threadId": task.thread_id, "turnId": task.turn_id})
+        try:
+            APP.request("turn/interrupt", {"threadId": task.thread_id, "turnId": task.turn_id})
+        except RuntimeError:
+            # 回合恰在检查之后结束时 app-server 会拒绝中断；turn/completed 可能稍晚于这条应答到达
+            if not task.done.wait(2):
+                raise
         task.done.wait(15)
     return _report(task, call)
 
@@ -999,17 +1055,14 @@ _SPAWN_SCHEMA = {
             "Wait this many seconds before returning: 120-300 gets the result directly for tasks expected to "
             "finish within a few minutes; 0 returns immediately for long tasks.")},
         "thread_id": {"type": "string", "description": (
-            "Follow-up: continue on an earlier task's thread with its full context; send only the new instructions.")},
-        "persist": {"type": "boolean", "description": (
-            "Save the thread to Codex history so a later Claude session can continue it with thread_id; "
-            "off by default.")},
+            "Follow-up: continue on an earlier task's thread in this session with its full context; send only the new instructions.")},
         "model": {"type": "string", "enum": MODELS, "description": MODEL_DESC},
         "effort": {"type": "string", "description": (
             "Reasoning effort, default high; valid values depend on the model, and an unsupported value fails "
             "the task. Set only when the user asks.")},
         "fast": {"type": "boolean", "description": (
-            "true = use Codex's Fast service tier for this turn; off by default and not carried over to "
-            "follow-ups. Set only when the user asks.")},
+            "true = use Codex's Fast service tier for this turn, false = standard tier; when omitted, on for "
+            "GPT-6.1 Terra and off otherwise. Not carried over to follow-ups. Set only when the user asks.")},
         "worktree": {"type": "boolean", "description": (
             "Run in a separate git worktree (branch codex-sub/<id>); use when several tasks edit the same "
             "repository in parallel, and merge the branch yourself afterwards. Created from the current HEAD, "
@@ -1050,6 +1103,7 @@ TOOLS = [
          "wait_s": {"type": "number", "description": (
              "Wait this many seconds first; reviews usually take 1-3 minutes; 0 returns immediately")},
          "model": {"type": "string", "enum": MODELS, "description": MODEL_DESC},
+         "fast": _SPAWN_SCHEMA["properties"]["fast"],
          "detach": {"type": "boolean", "description": (
              "true = you don't need the result; Claude is not stopped at the end of a turn because of it")}}},
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True}},
@@ -1116,8 +1170,6 @@ def _build_agy_tools(base_tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     sp["conversation_id"] = {"type": "string", "description": conversation_desc}
     sp["wait_s"]["description"] = (f"Wait this many seconds first (cap {WAIT_CAP_S}): 30-120 gets the result directly "
                                    "for short tasks; 0 returns immediately for long tasks")
-    sp["persist"]["description"] = ("Save the thread to Codex history so it can be continued with thread_id after "
-                                    "the server restarts; off by default")
     sp["detach"]["description"] = ("true = background task whose result you don't need; no reminder about it at the "
                                    "end of a turn")
 

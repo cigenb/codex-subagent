@@ -9,11 +9,11 @@
 ## 功能
 
 - 异步派发：`codex_spawn` 立即返回，宿主继续当前工作。多个任务在同一个常驻的 Codex 进程里并行，不用每次冷启动
-- 结果自动送回：Codex 做完后，结果在下一次动作时自动出现在对话里，不用轮询。Claude Code 下 `codex_wait` 超过两分钟自动转入后台，任务结束时唤醒会话；Antigravity 下由 `PreInvocation` / `Stop` hook 送达，单次 `codex_wait` 上限 150 秒（避开 3 分钟 MCP 调用超时），超时不会中止任务
+- 结果自动送回：Codex 做完后，结果在下一次动作时自动出现在对话里，不用轮询。Claude Code 下 `codex_wait` 超过两分钟自动转入后台，任务结束时唤醒会话；Antigravity 下由 `PreInvocation` / `Stop` hook 送达，并可通过 `antigravity/wait.py` 作为单个后台命令静默等待（任务完成时自动唤醒，不受 3 分钟 MCP 超时限制，且等待期间仍可继续对话）；同时也保留单次上限 150 秒的 `codex_wait`，超时不会中止任务
 - 中途干预：`codex_steer` 追加指令，Codex 在当前步骤后转向；`codex_interrupt` 中断，已做完的部分保留；带 `thread_id` 可以接着问
 - 代码审查：`codex_review` 调 Codex 自带的审查模式，不改文件、找缺陷、带文件行号
 - 宿主与会话隔离：Claude Code 每个窗口独立一个 Codex 进程；Antigravity 共享一个 Codex 进程并按 `conversation_id` 隔离 hook 投递。两者使用独立状态目录，可并行运行互不干扰
-- 模型独立：子代理默认 `gpt-6.2-sol` / 推理强度 `high` / 标准服务档，不受 Codex 桌面聊天设置影响；环境变量改默认值，也可以按任务传参（可选 GPT-6.2 Sol / GPT-6.2 Astra / GPT-6.1 Terra）
+- 模型独立：子代理默认 `gpt-6.3-astra` / 推理强度 `high` / 标准服务档，不受 Codex 桌面聊天设置影响；环境变量改默认值，也可以按任务传参（可选 GPT-6.3 Astra / GPT-6.1 Terra；Terra 默认走 Fast 档，`fast=false` 关闭）
 
 ## 原理
 
@@ -26,7 +26,7 @@ Antigravity               ──hook──> antigravity/hook.py
 ## 前置条件
 
 - Windows 11，Python 3.10+（`python` 在 PATH 里），Claude Code 2.1.212+ 或 Antigravity
-- 已登录的 Codex。默认用 Codex 桌面应用自带的 `codex.exe`（`%LOCALAPPDATA%\OpenAI\Codex\bin\` 下，随应用更新），不需要打开应用；npm 安装的 `@openai/codex` 也可以，或用 `CODEX_SUB_BIN` 指定路径。两者共用 `~/.codex` 的登录态和配置
+- 已登录的 Codex。默认用 Codex 桌面应用自带的 `codex.exe`（在 `C:\Program Files\WindowsApps\` 下的应用安装目录里，随应用更新；旧版应用放在 `%LOCALAPPDATA%\OpenAI\Codex\bin\`），不需要打开应用；npm 安装的 `@openai/codex` 也可以，或用 `CODEX_SUB_BIN` 指定路径。两者共用 `~/.codex` 的登录态和配置
 
 ## 安装
 
@@ -78,14 +78,14 @@ Antigravity 运行 `server.py --client antigravity` 与 `PreInvocation` / `Stop`
 
 | 工具 | 作用 |
 |---|---|
-| `codex_spawn` | 派任务。`wait_s` 先等一会儿，`thread_id` 续问，`worktree` 在独立分支里干，`model` / `effort` 按任务覆盖，`fast` 让该任务用 Codex 的 Fast 档 |
+| `codex_spawn` | 派任务。`wait_s` 先等一会儿，`thread_id` 续问，`worktree` 在独立分支里干，`model` / `effort` 按任务覆盖，`fast` 开关该任务的 Codex Fast 档（Terra 默认开） |
 | `codex_review` | 代码审查：未提交改动 / 相对基准分支 / 某个提交 / 自定义说明 |
 | `codex_wait` | 等结果（Claude Code 默认 3000 秒；Antigravity 默认 120 秒、上限 150 秒）；超时只返回状态，不会中止任务 |
 | `codex_status` | 列任务，或看某个任务的详情和全文 |
 | `codex_steer` | 给运行中的任务追加指令 |
 | `codex_interrupt` | 中断，保留已产出的部分 |
 
-- 任务默认是临时会话，不进 Codex 历史；跨宿主重启续问传 `persist=true`。子代理能用 `~/.codex` 里的技能和插件
+- 任务固定为内存临时会话，不进 Codex 历史；当前会话内传 `thread_id` 可多轮续问。子代理能用 `~/.codex` 里的技能和插件
 - 不关心结果的后台任务传 `detach=true`，宿主结束回合时不等它
 
 ## 权限
@@ -100,13 +100,13 @@ Antigravity 运行 `server.py --client antigravity` 与 `PreInvocation` / `Stop`
 |---|---|
 | `CODEX_SUB_BIN` | 自动查找 |
 | `CODEX_SUB_SANDBOX` | `danger-full-access` |
-| `CODEX_SUB_MODEL` / `CODEX_SUB_EFFORT` / `CODEX_SUB_SERVICE_TIER` | `gpt-6.2-sol` / `high` / `default` |
+| `CODEX_SUB_MODEL` / `CODEX_SUB_EFFORT` / `CODEX_SUB_SERVICE_TIER` | `gpt-6.3-astra` / `high` / `default` |
 | `CODEX_SUB_STATE_DIR` | `%LOCALAPPDATA%\codex-sub`（Claude 模式日志和会话状态；server 与 hook 要设同一个值） |
 | `CODEX_SUB_AGY_STATE_DIR` | `%LOCALAPPDATA%\codex-sub-agy`（Antigravity 模式日志和会话状态） |
 
 ## 说明
 
-- 依赖 `codex app-server` 的部分 experimental 接口，Codex 更新可能改协议；在 Codex 0.163 上验证
+- 依赖 `codex app-server` 的部分 experimental 接口，Codex 更新可能改协议；在 Codex 0.177 上验证
 - Claude Code 每个会话常驻一个 `app-server` 进程（约 150 MB），Antigravity 全应用共享一个；均随 MCP 服务退出，Windows 下由 MCP 服务进程持有 `KILL_ON_JOB_CLOSE` Job Object，在 MCP 服务异常终止时清理整棵进程树
 
 测试：`python tests/smoke.py`（会真的调 Codex，约 3 分钟）。
