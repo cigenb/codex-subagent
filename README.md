@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 Use Codex as a subagent inside Claude Code or Antigravity: the host delegates tasks, Codex works in the background, and finished results come back into the conversation on their own.
 
-Pure Python standard library, no third-party dependencies. Verified on Windows 11.
+Pure Python standard library, no third-party dependencies. Verified on Windows 11 and Linux (Debian 13, `codex` on PATH).
 
 ## Features
 
@@ -101,13 +101,14 @@ Subagents run with **the built-in sandbox off** (`sandbox=danger-full-access`) a
 | `CODEX_SUB_BIN` | auto-detected |
 | `CODEX_SUB_SANDBOX` | `danger-full-access` |
 | `CODEX_SUB_MODEL` / `CODEX_SUB_EFFORT` / `CODEX_SUB_SERVICE_TIER` | `gpt-6.3-astra` / `high` / `default` |
-| `CODEX_SUB_STATE_DIR` | `%LOCALAPPDATA%\codex-sub` (Claude mode logs and session state; server and hook must use the same value) |
+| `CODEX_SUB_MODELS` | `gpt-6.3-astra,gpt-6.1-terra` (models offered in the `model` enum; `CODEX_SUB_MODEL` is always added) |
+| `CODEX_SUB_STATE_DIR` | `%LOCALAPPDATA%\codex-sub`, on Linux `$XDG_STATE_HOME/codex-sub` or `~/.local/state/codex-sub` (Claude mode logs and session state; server and hook must use the same value) |
 | `CODEX_SUB_AGY_STATE_DIR` | `%LOCALAPPDATA%\codex-sub-agy` (Antigravity mode logs and session state) |
 
 ## Notes
 
 - Relies on some experimental `codex app-server` APIs; Codex updates may change the protocol. Verified with Codex 0.177
-- Each Claude Code session keeps one `app-server` process alive (~150 MB); Antigravity shares one across the app. Both exit with the MCP server, and on Windows a `KILL_ON_JOB_CLOSE` Job Object owned by the MCP server process cleans up the child tree if it terminates unexpectedly
+- Each Claude Code session keeps one `app-server` process alive (~150 MB); Antigravity shares one across the app. Both exit with the MCP server, and on Windows a `KILL_ON_JOB_CLOSE` Job Object owned by the MCP server process cleans up the child tree if it terminates unexpectedly. On Linux the app-server leads its own process group: shutdown signals the whole group, and the next server start removes a group left by a server that died
 
 Test: `python tests/smoke.py` (calls Codex for real, about 3 minutes).
 

@@ -37,12 +37,16 @@ def _detect_client(argv: List[str]) -> str:
 CLIENT = _detect_client(sys.argv)
 IS_AGY = CLIENT == "antigravity"
 
+def _default_state_root() -> Path:
+    if os.name == "nt":
+        return Path(os.environ.get("LOCALAPPDATA", Path.home()))
+    return Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state"))
+
+
 if IS_AGY:
-    STATE_DIR = Path(os.environ.get("CODEX_SUB_AGY_STATE_DIR") or (
-        Path(os.environ.get("LOCALAPPDATA", Path.home())) / "codex-sub-agy"))
+    STATE_DIR = Path(os.environ.get("CODEX_SUB_AGY_STATE_DIR") or (_default_state_root() / "codex-sub-agy"))
 else:
-    STATE_DIR = Path(os.environ.get("CODEX_SUB_STATE_DIR") or (
-        Path(os.environ.get("LOCALAPPDATA", Path.home())) / "codex-sub"))
+    STATE_DIR = Path(os.environ.get("CODEX_SUB_STATE_DIR") or (_default_state_root() / "codex-sub"))
 LOG_FILE = STATE_DIR / "server.log"
 
 # 子代理的模型参数独立于 ~/.codex/config.toml（桌面聊天可能开着 Fast，子代理走标准档）
@@ -53,7 +57,9 @@ DEFAULT_SERVICE_TIER = os.environ.get("CODEX_SUB_SERVICE_TIER", "default")
 FAST_SERVICE_TIER = "priority"  # Codex 界面里的 Fast
 
 # 可选模型：Codex 界面显示名 -> app-server 的 model id
-MODELS = ["gpt-6.3-astra", "gpt-6.1-terra"]
+MODELS = [m.strip() for m in os.environ.get("CODEX_SUB_MODELS", "gpt-6.3-astra,gpt-6.1-terra").split(",") if m.strip()]
+if DEFAULT_MODEL not in MODELS:
+    MODELS.insert(0, DEFAULT_MODEL)
 MODEL_DESC = ("GPT-6.3 Astra = gpt-6.3-astra (default), GPT-6.1 Terra = gpt-6.1-terra (Fast tier by default). "
               "Set only when the user asks for a specific model.")
 # 这些模型不传 fast 时默认走 Fast 档
@@ -120,7 +126,7 @@ def process_table() -> Dict[int, Tuple[int, str]]:
     """pid -> (ppid, exe 名)。"""
     result: Dict[int, Tuple[int, str]] = {}
     if os.name != "nt":
-        return result
+        return _proc_table()
 
     class PROCESSENTRY32(ctypes.Structure):
         _fields_ = [
@@ -147,6 +153,33 @@ def process_table() -> Dict[int, Tuple[int, str]]:
     return result
 
 
+def _proc_table() -> Dict[int, Tuple[int, str]]:
+    """Linux: pid -> (ppid, comm) from /proc/<pid>/stat; empty where /proc is missing (macOS)."""
+    result: Dict[int, Tuple[int, str]] = {}
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return result
+    for name in entries:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", "rb") as f:
+                raw = f.read().decode("utf-8", "replace")
+        except OSError:
+            continue
+        # comm sits in parentheses and may contain spaces or parentheses: split on the last ')'
+        lpar, rpar = raw.find("("), raw.rfind(")")
+        if lpar < 0 or rpar < 0:
+            continue
+        fields = raw[rpar + 2:].split()
+        try:
+            result[int(name)] = (int(fields[1]), raw[lpar + 1:rpar])
+        except (IndexError, ValueError):
+            continue
+    return result
+
+
 def ancestors(pid: int, table: Dict[int, Tuple[int, str]], limit: int = 8) -> List[int]:
     chain: List[int] = []
     cur = pid
@@ -165,8 +198,31 @@ def server_alive(table: Dict[int, Tuple[int, str]], server_pid: Any, claude_pid:
 
 
 def terminate_tree(pid: int) -> None:
-    subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], stdin=subprocess.DEVNULL,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    import signal
+    try:
+        pgid = os.getpgid(pid)
+    except OSError:
+        return
+    if pgid != pid:  # not a group leader we started: signal the process only
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+        return
+    with contextlib.suppress(OSError):
+        os.killpg(pgid, signal.SIGTERM)
+    deadline = time.time() + 2
+    while time.time() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except OSError:
+            return
+        time.sleep(0.1)
+    with contextlib.suppress(OSError):
+        os.killpg(pgid, signal.SIGKILL)
+
 
 
 def _attach_cleanup_job(proc: subprocess.Popen) -> Optional[int]:
@@ -454,6 +510,20 @@ class State:
                 pass
 
 
+def _orphan_of(entry: Tuple[int, str], app_pid: int, server_pid: Any) -> bool:
+    """The app-server still belongs to the dead MCP server.
+
+    Windows keeps the dead parent pid. Linux reparents orphans to init or a subreaper, so there the
+    proof is that the process still leads the process group the MCP server created for it.
+    """
+    if os.name == "nt":
+        return entry[0] == server_pid
+    try:
+        return os.getpgid(app_pid) == app_pid
+    except OSError:
+        return False
+
+
 def cleanup_stale_sessions() -> None:
     """清理已退出 MCP 服务的旧会话文件，并终止残留的 app-server（父进程异常终止时 finally 不会执行）。"""
     snapshot_at = time.time()
@@ -476,7 +546,7 @@ def cleanup_stale_sessions() -> None:
         # Windows 不会给残留子进程换父进程：父 pid 仍是已退出的 MCP 服务，借此排除 pid 被复用成别的进程
         app_pid = data.get("app_server_pid")
         entry = table.get(app_pid)
-        if entry and entry[0] == data.get("server_pid") and entry[1].lower().startswith(("codex", "node")):
+        if entry and entry[1].lower().startswith(("codex", "node")) and _orphan_of(entry, app_pid, data.get("server_pid")):
             log(f"清理残留 app-server {app_pid}（会话文件 {path.name}）")
             terminate_tree(app_pid)
         for p in session_files(path):
@@ -541,7 +611,8 @@ class AppServer:
                 self._stderr = None
             self._stderr = open(STATE.stderr_path, "wb")
             try:
-                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self._stderr)
+                posix = {} if os.name == "nt" else {"start_new_session": True}
+                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self._stderr, **posix)
             except Exception:
                 self._stderr.close()
                 self._stderr = None
