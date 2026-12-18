@@ -18,6 +18,7 @@ from server import STATE_DIR, ancestors, log, parse_host_pid, process_table, ser
 
 MAX_STOP_REMINDERS = 1  # 提醒一次后仍选择结束（例如用户说不用等）就直接结束回合
 TERMINAL = ("completed", "interrupted", "failed")
+WAIT_SCRIPT = str(Path(__file__).resolve().with_name("wait.py"))
 
 
 def emit(obj: Dict[str, Any]) -> None:
@@ -36,6 +37,17 @@ def read_payload() -> Dict[str, Any]:
         return {}
 
 
+def read_json(path: Path) -> Any:
+    """读状态或 ack 文件。server 用 os.replace 换文件的瞬间，Windows 上读会报 PermissionError，稍等重试。"""
+    for attempt in range(4):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except PermissionError:
+            if attempt == 3:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
 def _belongs(task: Dict[str, Any], conversation_id: str) -> bool:
     cid = str(task.get("conversation_id") or "")
     return bool(cid and conversation_id and cid == conversation_id)
@@ -46,9 +58,11 @@ def _has_actionable(event: str, tasks: Dict[str, Any], ack_path: Path, conversat
     if not tasks:
         return False
     try:
-        ack = json.loads(ack_path.read_text(encoding="utf-8")) if ack_path.exists() else {}
+        ack = read_json(ack_path) if ack_path.exists() else {}
     except (OSError, ValueError):
         return True  # 读不到 ack 时走加锁慢路径，避免漏送达
+    if not isinstance(ack, dict):
+        return True
     delivered = set(ack.get("delivered") or ())
     stop_reminders = ack.get("stop_reminders") or {}
     for t in tasks.values():
@@ -73,7 +87,7 @@ def _read_actionable_sessions(event: str, conversation_id: str) -> List[Tuple[Pa
         if path.name.endswith(".ack.json"):
             continue
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = read_json(path)
         except (OSError, ValueError):
             continue
         if not isinstance(data, dict):
@@ -146,7 +160,7 @@ def _active_waiters(
         except OSError:
             continue
         try:
-            w = json.loads(p.read_text(encoding="utf-8"))
+            w = read_json(p)
         except (OSError, ValueError):
             if now - mtime > 10:
                 try:
@@ -191,14 +205,22 @@ def deliver(
 ) -> None:
     # 拿锁后重读最新状态与 ack，防止并发 hook 之间读到旧快照
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        ack = json.loads(ack_path.read_text(encoding="utf-8")) if ack_path.exists() else {}
+        data = read_json(path)
     except (OSError, ValueError):
-        emit({})  # 另一个进程正在写，放弃本次避免重复送达
-        return
-    if not isinstance(data, dict) or not isinstance(ack, dict):
         emit({})
         return
+    if not isinstance(data, dict):
+        emit({})
+        return
+    try:
+        ack = read_json(ack_path) if ack_path.exists() else {}
+    except OSError:
+        emit({})
+        return
+    except ValueError:
+        ack = {}  # 原子替换写入，读到坏内容说明文件已损坏：当作空的重建，宁可重送不卡死
+    if not isinstance(ack, dict):
+        ack = {}
 
     tasks = data.get("tasks") or {}
     active_ids = set(tasks.keys())
@@ -228,8 +250,8 @@ def deliver(
                and not t.get("detach") and not t.get("waited")]
 
     if finished:
-        text = ("Codex subagent tasks finished; results below. Before changing anything, show the user the review "
-                "findings you plan to adopt. A task reporting done is not sign-off; verify critical changes yourself.\n\n"
+        text = ("Codex subagent tasks finished; results below. Continue the work they belong to. A task reporting done "
+                "is not sign-off; verify critical changes yourself.\n\n"
                 + "\n\n".join(t["text"] for t in finished))
         if event == "Stop":
             emit({"decision": "continue", "reason": text})
@@ -253,13 +275,18 @@ def deliver(
         for t in to_remind:
             ack["stop_reminders"][t["id"]] = ack["stop_reminders"].get(t["id"], 0) + 1
         ids = ", ".join(t["id"] for t in to_remind)
+        ids_arg = " ".join(t["id"] for t in to_remind)
+        cid_arg = f"--conversation-id {conversation_id} " if conversation_id else ""
         emit({
             "decision": "continue",
             "reason": (
-                f"Codex subagent tasks are still running: {ids}. If you need their results, start the background "
-                f"wait script (or call codex_wait, or do other work first). If the user said not to wait, just end "
-                f"your turn: the tasks keep running in the background and their results are delivered automatically "
-                f"next time. Do not interrupt tasks just to end the turn."
+                f"Codex subagent tasks are still running: {ids}. If you have no other local work and need their "
+                f"results, start the background waiter via run_command (WaitMsBeforeAsync=1500, omit "
+                f'NotificationTimeoutSeconds): python "{WAIT_SCRIPT}" {cid_arg}{ids_arg} and end your turn once it '
+                f"moves to the background (use codex_wait only when shell commands are unavailable or the user "
+                f"explicitly asked to wait inline). If the user said not to wait, just end your turn: the tasks keep "
+                f"running in the background and their results are delivered automatically next time. Do not interrupt "
+                f"tasks just to end the turn."
             ),
         })
         save_ack()  # 先输出再记账：输出失败时这次提醒不算用掉
@@ -297,7 +324,7 @@ def main() -> None:
             pass
         try:
             fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
+        except OSError:  # 已有 hook 持锁（FileExistsError），或锁文件正被删除（PermissionError）
             emit({})
             return
         os.close(fd)

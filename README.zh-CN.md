@@ -8,12 +8,12 @@
 
 ## 功能
 
-- 异步派发：`codex_spawn` 立即返回，宿主继续当前工作。多个任务在同一个常驻的 Codex 进程里并行，不用每次冷启动
-- 结果自动送回：Codex 做完后，结果在下一次动作时自动出现在对话里，不用轮询。Claude Code 下 `codex_wait` 超过两分钟自动转入后台，任务结束时唤醒会话；Antigravity 下由 `PreInvocation` / `Stop` hook 送达，并可通过 `antigravity/wait.py` 作为单个后台命令静默等待（任务完成时自动唤醒，不受 3 分钟 MCP 超时限制，且等待期间仍可继续对话）；同时也保留单次上限 150 秒的 `codex_wait`，超时不会中止任务
+- 异步派发：`codex_spawn` 默认返回任务 ID。多个任务可在同一个常驻的 Codex 进程里并行执行
+- 结果自动送回：宿主通过 hook 将完成结果送回对话，无需轮询。两种宿主的用法见[等待与结果](#等待与结果)
 - 中途干预：`codex_steer` 追加指令，Codex 在当前步骤后转向；`codex_interrupt` 中断，已做完的部分保留；带 `thread_id` 可以接着问
 - 代码审查：`codex_review` 调 Codex 自带的审查模式，不改文件、找缺陷、带文件行号
-- 宿主与会话隔离：Claude Code 每个窗口独立一个 Codex 进程；Antigravity 共享一个 Codex 进程并按 `conversation_id` 隔离 hook 投递。两者使用独立状态目录，可并行运行互不干扰
-- 模型独立：子代理默认 `gpt-6.3-astra` / 推理强度 `high` / 标准服务档，不受 Codex 桌面聊天设置影响；环境变量改默认值，也可以按任务传参（可选 GPT-6.3 Astra / GPT-6.1 Terra；Terra 默认走 Fast 档，`fast=false` 关闭）
+- 宿主与会话隔离：Claude Code 通过进程 ID 区分会话。Antigravity 按 `conversation_id` 投递 hook 结果。两种宿主默认使用独立的状态目录
+- 模型设置：默认模型为 `gpt-6.3-astra`，使用标准服务档。`codex_spawn` 默认推理强度为 `high`。`gpt-6.1-terra` 默认走 Fast 档，可用 `fast=false` 关闭
 
 ## 原理
 
@@ -78,21 +78,28 @@ Antigravity 运行 `server.py --client antigravity` 与 `PreInvocation` / `Stop`
 
 | 工具 | 作用 |
 |---|---|
-| `codex_spawn` | 派任务。`wait_s` 先等一会儿，`thread_id` 续问，`worktree` 在独立分支里干，`model` / `effort` 按任务覆盖，`fast` 开关该任务的 Codex Fast 档（Terra 默认开） |
-| `codex_review` | 代码审查：未提交改动 / 相对基准分支 / 某个提交 / 自定义说明 |
-| `codex_wait` | 等结果（Claude Code 默认 3000 秒；Antigravity 默认 120 秒、上限 150 秒）；超时只返回状态，不会中止任务 |
+| `codex_spawn` | 派任务（Claude Code 下可用 `wait_s` 先等一会儿；`thread_id` 续问；`worktree` 在独立分支里干；`model` / `effort` 按任务覆盖；`fast` 开关该任务的 Codex Fast 档，Terra 默认开） |
+| `codex_review` | 审查未提交改动、相对基准分支的改动、某个提交，或按自定义说明审查。支持 `model` 和 `fast`。只有 `codex_spawn` 接受 `effort` |
+| `codex_wait` | 等结果（Claude Code 默认 3000 秒；Antigravity 下作为前台等待兜底，默认 120 秒、上限 150 秒）；超时只返回状态，不会中止任务 |
 | `codex_status` | 列任务，或看某个任务的详情和全文 |
 | `codex_steer` | 给运行中的任务追加指令 |
 | `codex_interrupt` | 中断，保留已产出的部分 |
 
-- 任务固定为内存临时会话，不进 Codex 历史；当前会话内传 `thread_id` 可多轮续问。子代理能用 `~/.codex` 里的技能和插件
-- 不关心结果的后台任务传 `detach=true`，宿主结束回合时不等它
+- 任务结束后传 `thread_id` 可在同一内存线程上续问。线程不进 Codex 桌面历史。`app-server` 退出或重启后，旧线程 ID 失效，即使 MCP 服务仍在运行。子代理能用 `~/.codex` 里的技能和插件。
+- 传 `detach=true` 可免去回合结束时的等待提醒，hook 仍能送达结果。
+
+### 等待与结果
+
+- **Claude Code** 交互主会话默认将运行约两分钟的 `codex_wait` 等长调用转入后台，结果返回时唤醒会话。子代理发起的调用和默认的 `claude -p` 会话在前台等待。
+- **Antigravity** 的 `codex_spawn`（含续问）和 `codex_review` 需要传入当前 `conversation_id`，`PreInvocation` 或 `Stop` hook 才能自动送达结果。新任务传工作区绝对路径 `cwd`。`codex_wait` 或 `codex_status` 省略 `ids` 时，传 `conversation_id` 将范围限定在本会话。
+- **Antigravity** 无其他本地工作且需等待结果时，在后台运行 `python "<安装目录>\antigravity\wait.py" --conversation-id <cid> <task_id>`（`WaitMsBeforeAsync=1500`，不传 `NotificationTimeoutSeconds`）并结束回合，脚本退出时自动唤醒会话。等待器也可能因超时或未知 ID 退出，唤醒后根据送达结果或 `codex_status` 确认任务是否结束。`codex_wait` 仅用于无命令行环境或显式要求内联等待。
+- hook 和等待返回的预览可能只包含前 6000 字及前 30 个改动文件。用 `codex_status(ids=["<task_id>"], full=true)` 获取全文和完整文件列表。
 
 ## 权限
 
 子代理默认**关闭内置沙箱**（`sandbox=danger-full-access`）并**不请求交互式审批**（`approvalPolicy=never`）：能直接修改文件、执行命令，不中断等待确认；交互式提问会自动拒绝并由子代理自行判断，避免后台任务挂起等待输入。这么设是因为 Codex 的 Windows 沙箱用受限账户执行命令，读不到装在用户目录下的 Python、pnpm、uv 等工具，子代理无法运行测试。
 
-`codex_review` 用同样的默认：审查模式本身不改文件，但要跑 `git` 等命令。没有按任务选沙箱的参数：`read-only` 启用的是同一个受限沙箱，沙箱里任何命令都无法启动，Codex 连读文件都做不到。默认沙箱可用 `CODEX_SUB_SANDBOX` 改。
+`codex_review` 使用相同权限。审查模式用于检查改动，不编辑文件，但需要执行 `git` 等命令。Windows 下的 `read-only` 沙箱可能导致读文件的命令也无法启动。可用 `CODEX_SUB_SANDBOX` 修改服务默认值，不支持按任务选沙箱。
 
 ## 配置
 
@@ -107,9 +114,9 @@ Antigravity 运行 `server.py --client antigravity` 与 `PreInvocation` / `Stop`
 ## 说明
 
 - 依赖 `codex app-server` 的部分 experimental 接口，Codex 更新可能改协议；在 Codex 0.177 上验证
-- Claude Code 每个会话常驻一个 `app-server` 进程（约 150 MB），Antigravity 全应用共享一个；均随 MCP 服务退出，Windows 下由 MCP 服务进程持有 `KILL_ON_JOB_CLOSE` Job Object，在 MCP 服务异常终止时清理整棵进程树
+- 每个 MCP 服务在首次派发任务时启动一个 `app-server`，连接同一服务的 Antigravity 会话共用该进程。Windows 下服务尝试绑定 `KILL_ON_JOB_CLOSE` Job Object，用于异常退出时清理子进程树
 
-测试：`python tests/smoke.py`（会真的调 Codex，约 3 分钟）。
+在仓库根目录以 `CODEX_SUB_CLIENT=claude` 运行 `python tests/smoke.py`，确保使用临时 Claude 状态目录。测试会真实调用 Codex 并创建临时 Git 仓库。
 
 卸载：
 - Claude Code：`claude mcp remove codex-sub -s user`，再删掉 `~/.claude/settings.json` 里的三条 hook。

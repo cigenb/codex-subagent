@@ -151,8 +151,8 @@ def deliver(event: str, path: Path, data, ack_path: Path) -> None:
 
     if finished:
         text, sent, truncated = pack(
-            "Codex subagent tasks finished; results below. Before changing anything, show the user the review "
-            "findings you plan to adopt. A task reporting done is not sign-off; verify critical changes yourself.",
+            "Codex subagent tasks finished; results below. Continue the work they belong to. A task reporting done "
+            "is not sign-off; verify critical changes yourself.",
             finished, "codex_status")
         emit(event, text)
         ack["delivered"].extend(t["id"] for t in sent)

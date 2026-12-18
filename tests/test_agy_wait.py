@@ -34,14 +34,21 @@ def _load_module(name: str, path: Path):
 
 
 _TMP = tempfile.TemporaryDirectory(prefix="codex-sub-agytest-")
+_TMP_CLAUDE = tempfile.TemporaryDirectory(prefix="codex-sub-claudetest-")
 STATE = Path(_TMP.name)
 
 _prev_client = os.environ.get("CODEX_SUB_CLIENT")
 _prev_agy_dir = os.environ.get("CODEX_SUB_AGY_STATE_DIR")
+_prev_claude_dir = os.environ.get("CODEX_SUB_STATE_DIR")
 os.environ["CODEX_SUB_AGY_STATE_DIR"] = _TMP.name
 try:
+    os.environ["CODEX_SUB_CLIENT"] = "antigravity"
+    agy_server = _load_module("codex_sub_agy_server", ROOT / "server.py")
     agy_hook = _load_module("codex_sub_agy_hook", AGY_DIR / "hook.py")
     agy_wait = _load_module("codex_sub_agy_wait", AGY_DIR / "wait.py")
+    os.environ["CODEX_SUB_CLIENT"] = "claude"
+    os.environ["CODEX_SUB_STATE_DIR"] = _TMP_CLAUDE.name
+    claude_server = _load_module("codex_sub_claude_server", ROOT / "server.py")
 finally:
     if _prev_client is None:
         os.environ.pop("CODEX_SUB_CLIENT", None)
@@ -51,6 +58,10 @@ finally:
         os.environ.pop("CODEX_SUB_AGY_STATE_DIR", None)
     else:
         os.environ["CODEX_SUB_AGY_STATE_DIR"] = _prev_agy_dir
+    if _prev_claude_dir is None:
+        os.environ.pop("CODEX_SUB_STATE_DIR", None)
+    else:
+        os.environ["CODEX_SUB_STATE_DIR"] = _prev_claude_dir
 
 agy_hook.STATE_DIR = STATE
 agy_wait.STATE_DIR = STATE
@@ -139,6 +150,7 @@ class AgyWaitAndHookTest(unittest.TestCase):
 
         self.assertEqual(rc, 0)
         self.assertIn("[t1] completed", out)
+        self.assertIn("result preview queued for PreInvocation hook", out)
         self.assertNotIn("ok t1", out, "带 conversation_id 时正文由 PreInvocation 送达，不重复打印")
         self.assertEqual(list(STATE.glob("waiter-*.json")), [], "退出后应清理 waiter 文件")
 
@@ -298,6 +310,9 @@ class AgyWaitAndHookTest(unittest.TestCase):
         self.assertEqual(emitted[0].get("decision"), "continue")
         self.assertIn("t2", emitted[0]["reason"])
         self.assertNotIn("t1", emitted[0]["reason"])
+        self.assertIn("wait.py", emitted[0]["reason"])
+        self.assertIn("NotificationTimeoutSeconds", emitted[0]["reason"])
+        self.assertIn("--conversation-id conv-1 t2", emitted[0]["reason"])
         self.assertTrue(waiter_file.exists())
 
     def test_stop_hook_silent_when_all_running_watched(self):
@@ -357,6 +372,84 @@ class AgyWaitAndHookTest(unittest.TestCase):
 
         self.assertEqual(emitted[0].get("decision"), "continue")
         self.assertIn("t1", emitted[0]["reason"])
+
+    def test_agy_and_claude_schemas_and_instructions_isolated(self):
+        self.assertTrue(agy_server.IS_AGY)
+        self.assertFalse(claude_server.IS_AGY)
+
+        agy_by_name = {t["name"]: t for t in agy_server.TOOLS}
+        claude_by_name = {t["name"]: t for t in claude_server.TOOLS}
+
+        for tool_name in ("codex_spawn", "codex_review"):
+            self.assertIn("wait_s", claude_by_name[tool_name]["inputSchema"]["properties"])
+            self.assertNotIn("wait_s", agy_by_name[tool_name]["inputSchema"]["properties"])
+            self.assertNotIn("wait_s", agy_by_name[tool_name]["description"])
+
+        self.assertIn("omit cwd on thread_id follow-ups", agy_by_name["codex_spawn"]["description"])
+        self.assertIn("wait.py", agy_by_name["codex_wait"]["description"])
+        self.assertIn("NotificationTimeoutSeconds", agy_by_name["codex_wait"]["description"])
+        self.assertIn("wait.py", agy_server.INSTRUCTIONS)
+        self.assertIn("NotificationTimeoutSeconds", agy_server.INSTRUCTIONS)
+        self.assertNotIn("wait.py", claude_server.INSTRUCTIONS)
+
+    def test_tool_wait_timeout_note_isolated_between_agy_and_claude(self):
+        agy_server.STATE.tasks.clear()
+        t_conv = agy_server.Task("a1111111", "p", str(ROOT), False, conversation_id="conv-xyz")
+        t_plain = agy_server.Task("a2222222", "p", str(ROOT), False, conversation_id="")
+        agy_server.STATE.add(t_conv)
+        agy_server.STATE.add(t_plain)
+
+        out_conv = agy_server.tool_wait({"ids": ["a1111111"], "timeout": 0.01}, agy_server.Call())
+        self.assertIn("--conversation-id conv-xyz a1111111", out_conv)
+        self.assertIn("NotificationTimeoutSeconds", out_conv)
+        self.assertIn("do not loop codex_wait", out_conv)
+
+        out_any = agy_server.tool_wait({"ids": ["a1111111", "a2222222"], "mode": "any", "timeout": 0.01}, agy_server.Call())
+        self.assertIn("--conversation-id conv-xyz --mode any a1111111 a2222222", out_any)
+
+        out_plain = agy_server.tool_wait({"ids": ["a2222222"], "timeout": 0.01}, agy_server.Call())
+        self.assertIn('wait.py" a2222222', out_plain)
+        self.assertNotIn("--conversation-id", out_plain)
+
+        claude_server.STATE.tasks.clear()
+        t_claude = claude_server.Task("c1111111", "p", str(ROOT), False)
+        claude_server.STATE.add(t_claude)
+        out_claude = claude_server.tool_wait({"ids": ["c1111111"], "timeout": 0.01}, claude_server.Call())
+        self.assertIn("call codex_wait again or check codex_status.", out_claude)
+        self.assertNotIn("wait.py", out_claude)
+
+    def test_agents_md_keeps_install_placeholder(self):
+        rules = (AGY_DIR / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn(r"<install-dir>\antigravity\wait.py", rules)
+        self.assertIn("NotificationTimeoutSeconds", rules)
+
+    def test_hook_rebuilds_corrupt_ack_and_delivers(self):
+        write_session(self.session, {"t1": make_task("t1", "completed", conv="conv-1")})
+        self.ack.write_text("{broken", encoding="utf-8")
+        self.assertTrue(agy_hook._has_actionable("PreInvocation", {"t1": make_task("t1", "completed", conv="conv-1")},
+                                                 self.ack, "conv-1"))
+        emitted = []
+        with mock.patch.object(agy_hook, "emit", side_effect=emitted.append):
+            agy_hook.deliver("PreInvocation", "conv-1", self.session, self.ack)
+        self.assertEqual(len(emitted), 1)
+        self.assertIn("injectSteps", emitted[0])
+        self.assertEqual(json.loads(self.ack.read_text(encoding="utf-8"))["delivered"], ["t1"])
+
+    def test_read_json_retries_transient_permission_error(self):
+        self.ack.write_text('{"delivered": ["t1"]}', encoding="utf-8")
+        real_read = Path.read_text
+        calls = {"n": 0}
+
+        def flaky_read(path_obj, *args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise PermissionError("transient replace lock")
+            return real_read(path_obj, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", autospec=True, side_effect=flaky_read):
+            data = agy_hook.read_json(self.ack)
+        self.assertEqual(data, {"delivered": ["t1"]})
+        self.assertEqual(calls["n"], 2)
 
 
 if __name__ == "__main__":

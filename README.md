@@ -8,12 +8,12 @@ Pure Python standard library, no third-party dependencies. Verified on Windows 1
 
 ## Features
 
-- **Async dispatch**: `codex_spawn` returns immediately and the host carries on. Multiple tasks run in parallel inside one long-lived Codex process, without cold starts per task
-- **Automatic result delivery**: finished results are delivered on the next action without polling. In Claude Code, `codex_wait` moves to the background after two minutes and wakes the session on completion; in Antigravity, results arrive via `PreInvocation` / `Stop` hooks, and `antigravity/wait.py` lets Antigravity wait as a single background shell task (auto-waking on completion with no 3-minute MCP timeout loop, while keeping the conversation responsive). Inline `codex_wait` also remains available (caps at 150s per call) without stopping running tasks on timeout
+- **Async dispatch**: `codex_spawn` returns a task ID by default. Multiple tasks can run in parallel in one long-lived Codex process
+- **Automatic result delivery**: host hooks deliver finished results to the conversation without polling. See [Waiting and results](#waiting-and-results) for host-specific behavior
 - **Mid-flight control**: `codex_steer` sends a follow-up instruction and Codex changes course after its current step; `codex_interrupt` stops a task and keeps what's done; pass `thread_id` to continue a thread
 - **Code review**: `codex_review` runs Codex's built-in review mode — does not modify files, defect-focused, with file and line numbers
-- **Host & session isolation**: each Claude Code window gets its own Codex process; Antigravity shares one Codex process across conversations and isolates hook delivery by `conversation_id`. Claude Code and Antigravity use separate state directories and can run side by side
-- **Independent model settings**: subagents default to `gpt-6.3-astra` / reasoning effort `high` / standard service tier, unaffected by Codex desktop chat settings; change defaults via environment variables or override per task (GPT-6.3 Astra / GPT-6.1 Terra; Terra uses the Fast tier unless `fast=false`)
+- **Host & session isolation**: Claude Code identifies sessions by process ID. Antigravity routes hook results by `conversation_id`. The two hosts use separate state directories by default
+- **Model settings**: the default model is `gpt-6.3-astra` on the standard tier. `codex_spawn` defaults to `high` reasoning effort. `gpt-6.1-terra` uses the Fast tier unless `fast=false`
 
 ## How it works
 
@@ -78,21 +78,28 @@ Ask Claude Code or Antigravity directly. It delegates to Codex only when you ask
 
 | Tool | Purpose |
 |---|---|
-| `codex_spawn` | Dispatch a task. `wait_s` waits a while first, `thread_id` continues a thread, `worktree` runs in a separate branch, `model` / `effort` override per task, `fast` switches the Codex Fast tier on or off for that task (on by default for Terra) |
-| `codex_review` | Code review: uncommitted changes / against a base branch / a commit / custom instructions |
-| `codex_wait` | Wait for results (default 3000s in Claude Code; default 120s / max 150s in Antigravity); a timeout only returns the current state, the task keeps running |
+| `codex_spawn` | Dispatch a task (`wait_s` waits first in Claude Code; `thread_id` continues a thread; `worktree` runs in a separate branch; `model` / `effort` override per task; `fast` switches the Codex Fast tier on or off for that task, on by default for Terra) |
+| `codex_review` | Review uncommitted changes, compare against a base branch, review a commit, or follow custom instructions. Supports `model` and `fast`. Only `codex_spawn` accepts `effort` |
+| `codex_wait` | Wait for results (default 3000s in Claude Code; foreground fallback in Antigravity, default 120s / max 150s); a timeout only returns the current state, the task keeps running |
 | `codex_status` | List tasks, or show one task's details and full output |
 | `codex_steer` | Send a follow-up instruction to a running task |
 | `codex_interrupt` | Interrupt, keeping what has been produced |
 
-- Tasks run as ephemeral in-memory threads and never appear in Codex desktop history; pass `thread_id` to continue a thread within the active session. Subagents can use the skills and plugins in `~/.codex`
-- For fire-and-forget work pass `detach=true`; the host won't wait for it when ending its turn
+- Pass `thread_id` to continue a finished task's in-memory thread. Threads stay out of Codex desktop history and expire when `app-server` exits or restarts, even if the MCP server stays up. Subagents can use skills and plugins in `~/.codex`.
+- Pass `detach=true` to suppress end-of-turn reminders. Hooks can still deliver the result.
+
+### Waiting and results
+
+- **Claude Code** moves long MCP calls such as `codex_wait` to the background after about two minutes by default in the main interactive conversation. The result wakes the session. Subagent calls and default `claude -p` sessions wait in the foreground.
+- **Antigravity** requires the current `conversation_id` on `codex_spawn` (including follow-ups) and `codex_review` for automatic delivery via `PreInvocation` or `Stop`. Pass an absolute workspace `cwd` for new tasks. When omitting `ids` on `codex_wait` or `codex_status`, pass `conversation_id` to limit the query to your conversation.
+- To wait in **Antigravity** when no other local work remains, run `python "<install-dir>\antigravity\wait.py" --conversation-id <cid> <task_id>` as a background command (`WaitMsBeforeAsync=1500`, without `NotificationTimeoutSeconds`) and end the turn; Antigravity wakes the conversation when the waiter exits. The waiter can also exit on timeout or unknown IDs, so confirm completion from the delivered result or `codex_status`. Reserve `codex_wait` for environments without shell commands or explicit inline waits.
+- Hooks and waits may show only the first 6000 characters and 30 changed files. Use `codex_status(ids=["<task_id>"], full=true)` for the full result and file list.
 
 ## Permissions
 
 Subagents run with **the built-in sandbox off** (`sandbox=danger-full-access`) and **interactive tool approvals disabled** (`approvalPolicy=never`) by default: they can edit any file and run any command without stopping to ask, and interactive follow-up questions are automatically declined so background tasks do not pause waiting for input. The reason: Codex's Windows sandbox runs commands under a restricted account that cannot see tools installed in the user profile (Python, pnpm, uv, …), so a sandboxed subagent cannot run tests.
 
-`codex_review` uses the same default: review mode itself does not modify files, but it needs to run `git` and similar commands. There is no per-task sandbox option: `read-only` enables the same restricted sandbox, inside which no command can start, so Codex cannot even read files. The default can be changed with `CODEX_SUB_SANDBOX`.
+`codex_review` uses the same permissions. Review mode is intended to inspect changes without editing files and needs to run commands such as `git`. On Windows, the `read-only` sandbox can prevent even file-reading commands from starting. Set `CODEX_SUB_SANDBOX` to change the server default. There is no per-task sandbox option.
 
 ## Configuration
 
@@ -107,9 +114,9 @@ Subagents run with **the built-in sandbox off** (`sandbox=danger-full-access`) a
 ## Notes
 
 - Relies on some experimental `codex app-server` APIs; Codex updates may change the protocol. Verified with Codex 0.177
-- Each Claude Code session keeps one `app-server` process alive (~150 MB); Antigravity shares one across the app. Both exit with the MCP server, and on Windows a `KILL_ON_JOB_CLOSE` Job Object owned by the MCP server process cleans up the child tree if it terminates unexpectedly
+- Each MCP server starts one `app-server` on first dispatch. Antigravity conversations on the same server share it. On Windows, the server attempts to attach a `KILL_ON_JOB_CLOSE` Job Object to clean up child processes on unexpected exit
 
-Test: `python tests/smoke.py` (calls Codex for real, about 3 minutes).
+Run `python tests/smoke.py` from the repository root with `CODEX_SUB_CLIENT=claude` so the temporary Claude state directory is used. This test calls Codex and creates a temporary Git repository.
 
 Uninstall:
 - Claude Code: `claude mcp remove codex-sub -s user`, then remove the three hooks from `~/.claude/settings.json`.

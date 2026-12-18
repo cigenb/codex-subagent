@@ -205,7 +205,10 @@ def _format_done_report(
                 if tid in delivered:
                     lines.append(f"- [{tid}] {status} (already delivered to conversation)")
                 elif t.get("conversation_id"):
-                    lines.append(f"- [{tid}] {status} (full result delivered via PreInvocation hook, or call codex_status)")
+                    lines.append(
+                        f'- [{tid}] {status} (result preview queued for PreInvocation hook; '
+                        f'call codex_status(ids=["{tid}"], full=true) if over 6000 chars or 30 files)'
+                    )
                 else:
                     lines.append(f"- [{tid}] {status}")
                     text = str(t.get("text") or "").strip()
